@@ -217,6 +217,10 @@ const AdminPanel: React.FC = () => {
   const [detailUser, setDetailUser] = useState<User | null>(null);
   const [detailUserAssignments, setDetailUserAssignments] = useState<Record<number, boolean>>({});
   const [detailUserLoading, setDetailUserLoading] = useState(false);
+  const [detailUserTests, setDetailUserTests] = useState<Test[]>([]);
+  const [detailUserSearch, setDetailUserSearch] = useState('');
+  const [detailUserFilter, setDetailUserFilter] = useState<'all' | 'assigned' | 'unassigned'>('all');
+  const [detailUserBatchLoading, setDetailUserBatchLoading] = useState(false);
   const [passwordTarget, setPasswordTarget] = useState<User | null>(null);
   const [newUserPassword, setNewUserPassword] = useState('');
   const [passwordLoading, setPasswordLoading] = useState(false);
@@ -1050,6 +1054,9 @@ const AdminPanel: React.FC = () => {
     setDetailUser(user);
     setDetailUserLoading(true);
     setDetailUserAssignments({});
+    setDetailUserSearch('');
+    setDetailUserFilter('all');
+    setDetailUserTests(tests.length > 0 ? tests : []);
     try {
       const [testsRes, assignmentsRes] = await Promise.all([
         fetch(`${API_BASE}/api/tests`, { headers: authHeaders }),
@@ -1061,6 +1068,7 @@ const AdminPanel: React.FC = () => {
         const map: Record<number, boolean> = {};
         allTests.forEach(t => { map[t.id] = assignedIds.has(t.id); });
         setDetailUserAssignments(map);
+        setDetailUserTests(allTests);
       }
     } catch {
       // ignore
@@ -1069,10 +1077,21 @@ const AdminPanel: React.FC = () => {
     }
   };
 
+  const closeUserDetailModal = () => {
+    setDetailUser(null);
+    setDetailUserSearch('');
+    setDetailUserFilter('all');
+    fetchUserSummaries();
+  };
+
   const toggleDetailAssignment = async (testId: number, currentlyAssigned: boolean) => {
+    if (!detailUser) return;
+    const targetUserId = detailUser.id;
+    // Optimistic update
+    setDetailUserAssignments(prev => ({ ...prev, [testId]: !currentlyAssigned }));
     try {
       if (currentlyAssigned) {
-        await fetch(`${API_BASE}/api/tests/${testId}/assignments/${detailUser?.id}`, {
+        await fetch(`${API_BASE}/api/tests/${testId}/assignments/${targetUserId}`, {
           method: 'DELETE',
           headers: authHeaders,
         });
@@ -1080,13 +1099,101 @@ const AdminPanel: React.FC = () => {
         await fetch(`${API_BASE}/api/tests/${testId}/assignments`, {
           method: 'POST',
           headers: { ...authHeaders, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ userId: detailUser?.id }),
+          body: JSON.stringify({ userId: targetUserId }),
         });
       }
-      setDetailUserAssignments(prev => ({ ...prev, [testId]: !currentlyAssigned }));
       setAssignments({});
     } catch {
-      // ignore
+      // Revert if error
+      setDetailUserAssignments(prev => ({ ...prev, [testId]: currentlyAssigned }));
+    }
+  };
+
+  const activeUserTests = useMemo(() => {
+    const list = detailUserTests.length > 0 ? detailUserTests : tests;
+    return list.filter(t => !t.is_deleted);
+  }, [detailUserTests, tests]);
+
+  const totalAssignedCount = useMemo(() => {
+    return activeUserTests.filter(t => Boolean(detailUserAssignments[t.id])).length;
+  }, [activeUserTests, detailUserAssignments]);
+
+  const totalUnassignedCount = activeUserTests.length - totalAssignedCount;
+
+  const filteredDetailTests = useMemo(() => {
+    const raw = detailUserSearch.trim().toLowerCase();
+
+    // Support typing status keywords directly in the search box
+    let textQuery = raw;
+    let queryStatusFilter: 'all' | 'assigned' | 'unassigned' = 'all';
+
+    if (['checked', 'assigned', 'assign', 'yes'].includes(raw)) {
+      queryStatusFilter = 'assigned';
+      textQuery = '';
+    } else if (['unchecked', 'unassigned', 'uncheck', 'no'].includes(raw)) {
+      queryStatusFilter = 'unassigned';
+      textQuery = '';
+    } else if (raw.startsWith('checked:') || raw.startsWith('is:checked') || raw.startsWith('is:assigned')) {
+      queryStatusFilter = 'assigned';
+      textQuery = raw.replace(/^(checked:|is:checked\s*|is:assigned\s*)/, '').trim();
+    } else if (raw.startsWith('unchecked:') || raw.startsWith('is:unchecked') || raw.startsWith('is:unassigned')) {
+      queryStatusFilter = 'unassigned';
+      textQuery = raw.replace(/^(unchecked:|is:unchecked\s*|is:unassigned\s*)/, '').trim();
+    }
+
+    const effectiveFilter = queryStatusFilter !== 'all' ? queryStatusFilter : detailUserFilter;
+
+    return activeUserTests.filter(t => {
+      const isAssigned = Boolean(detailUserAssignments[t.id]);
+
+      if (effectiveFilter === 'assigned' && !isAssigned) return false;
+      if (effectiveFilter === 'unassigned' && isAssigned) return false;
+
+      if (!textQuery) return true;
+
+      const nameMatch = t.name ? t.name.toLowerCase().includes(textQuery) : false;
+      const descMatch = t.description ? t.description.toLowerCase().includes(textQuery) : false;
+      const idMatch = String(t.id).includes(textQuery);
+
+      return nameMatch || descMatch || idMatch;
+    });
+  }, [activeUserTests, detailUserAssignments, detailUserFilter, detailUserSearch]);
+
+  const handleBatchToggleAssignments = async (assign: boolean) => {
+    if (!detailUser || filteredDetailTests.length === 0) return;
+    const targetUserId = detailUser.id;
+    const targets = filteredDetailTests.filter(t => Boolean(detailUserAssignments[t.id]) !== assign);
+    if (targets.length === 0) return;
+
+    setDetailUserBatchLoading(true);
+    setDetailUserAssignments(prev => {
+      const next = { ...prev };
+      targets.forEach(t => { next[t.id] = assign; });
+      return next;
+    });
+
+    try {
+      await Promise.all(
+        targets.map(t => {
+          if (assign) {
+            return fetch(`${API_BASE}/api/tests/${t.id}/assignments`, {
+              method: 'POST',
+              headers: { ...authHeaders, 'Content-Type': 'application/json' },
+              body: JSON.stringify({ userId: targetUserId }),
+            });
+          } else {
+            return fetch(`${API_BASE}/api/tests/${t.id}/assignments/${targetUserId}`, {
+              method: 'DELETE',
+              headers: authHeaders,
+            });
+          }
+        })
+      );
+      setAssignments({});
+    } catch (err) {
+      console.error('Batch assignment failed', err);
+    } finally {
+      setDetailUserBatchLoading(false);
     }
   };
 
@@ -4192,49 +4299,372 @@ const AdminPanel: React.FC = () => {
         </div>
       )}
       {detailUser && (
-        <div className="modal-overlay" onClick={() => setDetailUser(null)}>
-          <div className="modal" onClick={e => e.stopPropagation()}>
-            <div className="modal-header">
-              <h3>Manage Tests — {detailUser.username}</h3>
-              <button className="modal-close" onClick={() => setDetailUser(null)}>✕</button>
+        <div className="modal-overlay" onClick={closeUserDetailModal}>
+          <div
+            className="modal"
+            style={{
+              maxWidth: '840px',
+              width: '95%',
+              maxHeight: '90vh',
+              display: 'flex',
+              flexDirection: 'column',
+              overflow: 'hidden',
+              boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.5), 0 10px 10px -5px rgba(0, 0, 0, 0.4)',
+              border: '1px solid var(--border-color, #334155)',
+              borderRadius: '16px',
+              background: 'var(--bg-secondary, #1e293b)'
+            }}
+            onClick={e => e.stopPropagation()}
+          >
+            <div
+              className="modal-header"
+              style={{
+                padding: '1.25rem 1.75rem',
+                borderBottom: '1px solid var(--border-color, #334155)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                background: 'rgba(0, 0, 0, 0.15)'
+              }}
+            >
+              <div>
+                <h3 style={{ margin: 0, fontSize: '1.2rem', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                  <span>🧪</span> Manage Tests — <span style={{ color: 'var(--accent-color, #818cf8)' }}>{detailUser.username}</span>
+                </h3>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', marginTop: '0.4rem', fontSize: '0.82rem', color: 'var(--text-muted, #94a3b8)' }}>
+                  <span>{currentApp?.name ? `App: ${currentApp.name}` : 'Application Tests'}</span>
+                  <span>•</span>
+                  <span>
+                    <strong style={{ color: '#10b981' }}>{totalAssignedCount}</strong> assigned of <strong>{activeUserTests.length}</strong> total
+                  </span>
+                </div>
+              </div>
+              <button className="modal-close" onClick={closeUserDetailModal} title="Close">✕</button>
             </div>
-            <div className="modal-body">
-              {detailUserLoading ? (
-                <p className="admin-hint">Loading...</p>
-              ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
-                  <div>
-                    <h4>Assigned Tests</h4>
-                    {tests.filter(t => !t.is_deleted && detailUserAssignments[t.id]).length === 0 ? (
-                      <p className="admin-hint">No assigned tests.</p>
-                    ) : (
-                      <div className="selected-tags">
-                        {tests.filter(t => !t.is_deleted && detailUserAssignments[t.id]).map(t => (
-                          <span key={t.id} className="selected-tag" style={{ border: '1px solid #ef444455', background: '#ef444412', color: '#ef4444' }}>
-                            {t.name}
-                            <button type="button" onClick={() => toggleDetailAssignment(t.id, true)}>×</button>
-                          </span>
-                        ))}
-                      </div>
+
+            <div
+              className="modal-body"
+              style={{
+                padding: '1.25rem 1.75rem',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '1rem',
+                overflow: 'hidden',
+                flex: 1
+              }}
+            >
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+                <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                  {/* Search Box */}
+                  <div style={{ flex: '1 1 280px', position: 'relative' }}>
+                    <input
+                      type="text"
+                      className="user-input"
+                      placeholder="Search tests by name or 'checked' / 'unchecked'..."
+                      value={detailUserSearch}
+                      onChange={e => setDetailUserSearch(e.target.value)}
+                      style={{
+                        width: '100%',
+                        paddingLeft: '2.4rem',
+                        paddingRight: detailUserSearch ? '2.2rem' : '1rem',
+                        height: '40px',
+                        boxSizing: 'border-box',
+                        fontSize: '0.9rem'
+                      }}
+                      autoFocus
+                    />
+                    <span style={{ position: 'absolute', left: '0.85rem', top: '50%', transform: 'translateY(-50%)', opacity: 0.6, pointerEvents: 'none', fontSize: '0.95rem' }}>
+                      🔍
+                    </span>
+                    {detailUserSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setDetailUserSearch('')}
+                        style={{
+                          position: 'absolute',
+                          right: '0.75rem',
+                          top: '50%',
+                          transform: 'translateY(-50%)',
+                          background: 'transparent',
+                          border: 'none',
+                          color: 'var(--text-muted, #94a3b8)',
+                          cursor: 'pointer',
+                          fontSize: '1rem',
+                          padding: '2px 6px',
+                          borderRadius: '4px'
+                        }}
+                        title="Clear search"
+                      >
+                        ✕
+                      </button>
                     )}
                   </div>
-                  <div>
-                    <h4>Unassigned Tests</h4>
-                    {tests.filter(t => !t.is_deleted && !detailUserAssignments[t.id]).length === 0 ? (
-                      <p className="admin-hint">All tests are assigned.</p>
-                    ) : (
-                      <div className="selected-tags">
-                        {tests.filter(t => !t.is_deleted && !detailUserAssignments[t.id]).map(t => (
-                          <span key={t.id} className="selected-tag" style={{ border: '1px solid #10b98155', background: '#10b98112', color: '#10b981' }}>
-                            {t.name}
-                            <button type="button" onClick={() => toggleDetailAssignment(t.id, false)}>+</button>
-                          </span>
-                        ))}
-                      </div>
-                    )}
+
+                  {/* Filter Pills */}
+                  <div style={{
+                    display: 'inline-flex',
+                    gap: '0.25rem',
+                    background: 'rgba(15, 23, 42, 0.6)',
+                    padding: '4px',
+                    borderRadius: '8px',
+                    border: '1px solid var(--border-color, #334155)',
+                    height: '40px',
+                    boxSizing: 'border-box',
+                    alignItems: 'center'
+                  }}>
+                    <button
+                      type="button"
+                      onClick={() => setDetailUserFilter('all')}
+                      style={{
+                        border: 'none',
+                        padding: '0.35rem 0.75rem',
+                        borderRadius: '6px',
+                        fontSize: '0.82rem',
+                        cursor: 'pointer',
+                        background: detailUserFilter === 'all' ? 'var(--accent-color, #6366f1)' : 'transparent',
+                        color: detailUserFilter === 'all' ? '#ffffff' : 'var(--text-secondary, #94a3b8)',
+                        fontWeight: detailUserFilter === 'all' ? 600 : 400,
+                        transition: 'all 0.15s ease'
+                      }}
+                    >
+                      All ({activeUserTests.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDetailUserFilter('assigned')}
+                      style={{
+                        border: 'none',
+                        padding: '0.35rem 0.75rem',
+                        borderRadius: '6px',
+                        fontSize: '0.82rem',
+                        cursor: 'pointer',
+                        background: detailUserFilter === 'assigned' ? 'rgba(16, 185, 129, 0.9)' : 'transparent',
+                        color: detailUserFilter === 'assigned' ? '#ffffff' : 'var(--text-secondary, #94a3b8)',
+                        fontWeight: detailUserFilter === 'assigned' ? 600 : 400,
+                        transition: 'all 0.15s ease'
+                      }}
+                    >
+                      ✓ Assigned ({totalAssignedCount})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDetailUserFilter('unassigned')}
+                      style={{
+                        border: 'none',
+                        padding: '0.35rem 0.75rem',
+                        borderRadius: '6px',
+                        fontSize: '0.82rem',
+                        cursor: 'pointer',
+                        background: detailUserFilter === 'unassigned' ? 'rgba(239, 68, 68, 0.85)' : 'transparent',
+                        color: detailUserFilter === 'unassigned' ? '#ffffff' : 'var(--text-secondary, #94a3b8)',
+                        fontWeight: detailUserFilter === 'unassigned' ? 600 : 400,
+                        transition: 'all 0.15s ease'
+                      }}
+                    >
+                      ○ Unassigned ({totalUnassignedCount})
+                    </button>
                   </div>
                 </div>
-              )}
+
+                {/* Sub-bar with Counts and Quick Actions */}
+                <div style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: '0.5rem',
+                  fontSize: '0.82rem',
+                  color: 'var(--text-muted, #94a3b8)',
+                  padding: '0 0.25rem'
+                }}>
+                  <span>
+                    Showing <strong style={{ color: 'var(--text-primary)' }}>{filteredDetailTests.length}</strong> of {activeUserTests.length} tests
+                    {detailUserSearch && <span> matching "<em>{detailUserSearch}</em>"</span>}
+                  </span>
+                  <div style={{ display: 'flex', gap: '0.5rem' }}>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ fontSize: '0.78rem', padding: '0.28rem 0.65rem' }}
+                      onClick={() => handleBatchToggleAssignments(true)}
+                      disabled={detailUserBatchLoading || filteredDetailTests.length === 0 || filteredDetailTests.every(t => detailUserAssignments[t.id])}
+                      title="Assign all currently visible tests"
+                    >
+                      {detailUserBatchLoading ? 'Updating...' : `Assign Visible (${filteredDetailTests.filter(t => !detailUserAssignments[t.id]).length})`}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ fontSize: '0.78rem', padding: '0.28rem 0.65rem' }}
+                      onClick={() => handleBatchToggleAssignments(false)}
+                      disabled={detailUserBatchLoading || filteredDetailTests.length === 0 || filteredDetailTests.every(t => !detailUserAssignments[t.id])}
+                      title="Unassign all currently visible tests"
+                    >
+                      {detailUserBatchLoading ? 'Updating...' : `Unassign Visible (${filteredDetailTests.filter(t => detailUserAssignments[t.id]).length})`}
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Table Container */}
+              <div style={{
+                flex: 1,
+                overflowY: 'auto',
+                border: '1px solid var(--border-color, #334155)',
+                borderRadius: '8px',
+                background: 'rgba(15, 23, 42, 0.4)',
+                maxHeight: '48vh'
+              }}>
+                {detailUserLoading ? (
+                  <div style={{ padding: '2.5rem', textAlign: 'center', color: 'var(--text-muted)' }}>
+                    <p style={{ margin: 0 }}>Loading tests and user assignments...</p>
+                  </div>
+                ) : activeUserTests.length === 0 ? (
+                  <div style={{ padding: '2.5rem', textAlign: 'center', color: 'var(--text-muted)' }}>
+                    <p style={{ margin: 0 }}>No tests available in this application.</p>
+                  </div>
+                ) : filteredDetailTests.length === 0 ? (
+                  <div style={{ padding: '2.5rem', textAlign: 'center', color: 'var(--text-muted)' }}>
+                    <p style={{ margin: '0 0 0.75rem 0' }}>No tests match your current search or filter.</p>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ fontSize: '0.8rem', padding: '0.3rem 0.8rem' }}
+                      onClick={() => { setDetailUserSearch(''); setDetailUserFilter('all'); }}
+                    >
+                      Reset Filters
+                    </button>
+                  </div>
+                ) : (
+                  <table className="manage-tests-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.88rem' }}>
+                    <thead style={{ position: 'sticky', top: 0, zIndex: 5 }}>
+                      <tr>
+                        <th style={{ width: '50px', textAlign: 'center', padding: '0.75rem 0.5rem' }}>
+                          <input
+                            type="checkbox"
+                            checked={filteredDetailTests.length > 0 && filteredDetailTests.every(t => detailUserAssignments[t.id])}
+                            ref={el => {
+                              if (el) {
+                                const hasSome = filteredDetailTests.some(t => detailUserAssignments[t.id]);
+                                const hasAll = filteredDetailTests.length > 0 && filteredDetailTests.every(t => detailUserAssignments[t.id]);
+                                el.indeterminate = hasSome && !hasAll;
+                              }
+                            }}
+                            onChange={e => handleBatchToggleAssignments(e.target.checked)}
+                            title={filteredDetailTests.every(t => detailUserAssignments[t.id]) ? 'Unassign all visible' : 'Assign all visible'}
+                            style={{ width: '16px', height: '16px', cursor: 'pointer', accentColor: '#10b981' }}
+                          />
+                        </th>
+                        <th style={{ textAlign: 'left', padding: '0.75rem 0.85rem' }}>Test Name</th>
+                        <th style={{ textAlign: 'center', width: '130px', padding: '0.75rem 0.75rem' }}>Status</th>
+                        <th style={{ textAlign: 'right', width: '100px', padding: '0.75rem 1rem' }}>Action</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredDetailTests.map(t => {
+                        const isAssigned = Boolean(detailUserAssignments[t.id]);
+                        return (
+                          <tr
+                            key={t.id}
+                            onClick={() => toggleDetailAssignment(t.id, isAssigned)}
+                            style={{
+                              cursor: 'pointer',
+                              background: isAssigned ? 'rgba(16, 185, 129, 0.07)' : 'transparent',
+                              transition: 'background-color 0.15s ease'
+                            }}
+                            className={`manage-user-test-row ${isAssigned ? 'assigned-row' : ''}`}
+                          >
+                            <td
+                              style={{ textAlign: 'center', padding: '0.65rem 0.5rem' }}
+                              onClick={e => e.stopPropagation()}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={isAssigned}
+                                onChange={() => toggleDetailAssignment(t.id, isAssigned)}
+                                style={{ width: '16px', height: '16px', cursor: 'pointer', accentColor: '#10b981' }}
+                              />
+                            </td>
+                            <td style={{ padding: '0.65rem 0.85rem' }}>
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.15rem' }}>
+                                <span style={{ fontWeight: isAssigned ? 600 : 400, color: isAssigned ? 'var(--text-primary)' : 'var(--text-secondary)' }}>
+                                  {t.name}
+                                </span>
+                                {t.description && (
+                                  <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '450px' }}>
+                                    {t.description}
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                            <td style={{ textAlign: 'center', padding: '0.65rem 0.75rem' }}>
+                              {isAssigned ? (
+                                <span style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '0.25rem',
+                                  fontSize: '0.75rem',
+                                  fontWeight: 600,
+                                  padding: '0.2rem 0.6rem',
+                                  borderRadius: '12px',
+                                  background: 'rgba(16, 185, 129, 0.15)',
+                                  color: '#10b981',
+                                  border: '1px solid rgba(16, 185, 129, 0.3)'
+                                }}>
+                                  ✓ Assigned
+                                </span>
+                              ) : (
+                                <span style={{
+                                  display: 'inline-block',
+                                  fontSize: '0.75rem',
+                                  padding: '0.2rem 0.6rem',
+                                  borderRadius: '12px',
+                                  background: 'rgba(148, 163, 184, 0.1)',
+                                  color: 'var(--text-muted, #94a3b8)',
+                                  border: '1px solid rgba(148, 163, 184, 0.2)'
+                                }}>
+                                  Unassigned
+                                </span>
+                              )}
+                            </td>
+                            <td style={{ textAlign: 'right', padding: '0.65rem 1rem' }} onClick={e => e.stopPropagation()}>
+                              <button
+                                type="button"
+                                className={isAssigned ? 'btn-danger' : 'btn-secondary'}
+                                style={{ fontSize: '0.75rem', padding: '0.22rem 0.6rem' }}
+                                onClick={() => toggleDetailAssignment(t.id, isAssigned)}
+                              >
+                                {isAssigned ? 'Remove' : 'Assign'}
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+
+              {/* Modal Footer */}
+              <div style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                paddingTop: '0.75rem',
+                borderTop: '1px solid var(--border-color, #334155)'
+              }}>
+                <span style={{ fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+                  Changes take effect immediately.
+                </span>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={closeUserDetailModal}
+                  style={{ minWidth: '90px' }}
+                >
+                  Done
+                </button>
+              </div>
             </div>
           </div>
         </div>
