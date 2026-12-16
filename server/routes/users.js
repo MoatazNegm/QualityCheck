@@ -446,6 +446,17 @@ router.post('/', authenticateToken, requireAdmin, async (req, res) => {
       return res.status(400).json({ error: 'Username and password required' });
     }
     
+    if (!Array.isArray(appIds) || appIds.length === 0 || appIds.some(id => isNaN(parseInt(id, 10)))) {
+      return res.status(400).json({ error: 'At least one application must be selected for the user' });
+    }
+    // App admins may only assign users to applications they themselves belong to
+    if (!isGlobalAdminUser(req.user)) {
+      const callerApps = getUserAssignedApps(req.user);
+      if (appIds.some(id => !callerApps.includes(parseInt(id, 10)))) {
+        return res.status(403).json({ error: 'You can only assign users to your own applications' });
+      }
+    }
+
     const hashedPassword = await bcrypt.hash(password, 10);
     
     let groups = user_groups;
@@ -461,8 +472,8 @@ router.post('/', authenticateToken, requireAdmin, async (req, res) => {
 
     const newUserId = result.lastInsertRowid;
 
-    // Assign apps (default to App 1 if none specified)
-    let selectedAppIds = Array.isArray(appIds) && appIds.length > 0 ? appIds.map(id => parseInt(id, 10)) : [1];
+    // Assign only the explicitly selected apps (no implicit TopStor default)
+    const selectedAppIds = [...new Set(appIds.map(id => parseInt(id, 10)))];
 
     for (const appId of selectedAppIds) {
       await testsDb.prepare('INSERT OR IGNORE INTO user_apps (user_id, app_id) VALUES (?, ?)').run(newUserId, appId);

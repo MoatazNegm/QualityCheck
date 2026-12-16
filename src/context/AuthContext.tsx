@@ -200,6 +200,9 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     setUser(data.user);
     if (data.assignedApps) setAssignedApps(data.assignedApps);
     if (data.allApps) setAllApps(data.allApps);
+    // A key is locked to one app: never inherit a stale app/admin-mode from a previous session
+    localStorage.setItem('qc_admin_panel_mode', 'false');
+    if (data.selectedApp) localStorage.setItem('qc_current_app_id', String(data.selectedApp));
     localStorage.setItem('token', data.token);
     syncCookieToken(data.token);
   };

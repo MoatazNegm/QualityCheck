@@ -464,12 +464,15 @@ const AdminPanel: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token, currentApp?.id, isAdminPanelMode]);
 
+  // New users default to the application currently being managed only (never "all apps"/TopStor).
+  // In the global admin panel nothing is pre-selected so the admin must choose explicitly.
+  const defaultNewUserAppIds = (): number[] =>
+    (!isAdminPanelMode && currentApp) ? [currentApp.id] : [];
+
   useEffect(() => {
-    if (apps.length > 0 && newUserAppIds.length === 0) {
-      setNewUserAppIds(apps.map(a => a.id));
-    }
+    setNewUserAppIds(defaultNewUserAppIds());
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [apps]);
+  }, [currentApp?.id, isAdminPanelMode]);
 
   // Only fetch data required by the currently active tab to avoid starving Reports or other views
   useEffect(() => {
@@ -1411,6 +1414,10 @@ const AdminPanel: React.FC = () => {
   const handleCreateUser = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!newUsername.trim() || !newPassword.trim()) return;
+    if (newUserAppIds.length === 0) {
+      setUserError('Select at least one application for this user.');
+      return;
+    }
     setCreatingUser(true);
     setUserError('');
     setUserSuccess('');
@@ -1424,7 +1431,7 @@ const AdminPanel: React.FC = () => {
           password: newPassword,
           isAdmin,
           user_groups: newUserGroups,
-          appIds: newUserAppIds.length > 0 ? newUserAppIds : [1],
+          appIds: newUserAppIds,
           testAssignmentsByApp: newUserCustomAssignments
         }),
       });
@@ -1436,7 +1443,7 @@ const AdminPanel: React.FC = () => {
         setNewUsername('');
         setNewPassword('');
         setNewUserGroups(['testers']);
-        setNewUserAppIds(apps.map(a => a.id));
+        setNewUserAppIds(defaultNewUserAppIds());
         setNewUserCustomAssignments({});
         setCustomizeAppId(null);
         fetchUsers();
