@@ -351,7 +351,68 @@ router.get('/', authenticateToken, async (req, res) => {
     const isFullAccess = req.user.isAdmin || groups.includes('developers') || groups.includes('admins');
     const isMinimal = req.query.minimal === 'true';
     const selectCols = isMinimal ? 't.id, t.name, t.app_id, t.is_deleted' : 't.*';
+    // Optional pagination (?page=1&limit=20). Without it the response stays a plain array (API compatibility).
+    const wantsPaging = !isMinimal && (req.query.page !== undefined || req.query.limit !== undefined);
+    const pageSize = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 1), 100);
+    let page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+    let pagingMeta = null;
     let tests;
+
+    // Admin/developer lists: page straight from SQL (LIMIT/OFFSET) with optional name search and disabled filter.
+    if (isFullAccess && wantsPaging) {
+      const deletedOnly = req.query.deleted === 'true';
+      const q = String(req.query.q || '').trim().toLowerCase();
+      const where = [`COALESCE(t.is_deleted, 0) = ${deletedOnly ? 1 : 0}`];
+      const args = [];
+      if (appId === 'all') {
+        if (!isGlobalAdminUser(req.user)) {
+          const userAssigned = getUserAssignedApps(req.user);
+          if (userAssigned.length === 0) {
+            return res.json({ items: [], total: 0, page: 1, pageSize, totalPages: 1, activeTest: null, allMonthlyLocked: false });
+          }
+          where.push(`t.app_id IN (${userAssigned.map(() => '?').join(',')})`);
+          args.push(...userAssigned);
+        }
+        where.push('(a.is_deleted IS NULL OR a.is_deleted = 0)');
+      } else {
+        where.push('t.app_id = ?');
+        args.push(appId);
+      }
+      if (q) {
+        // '!' is the LIKE escape character so user input can never act as a wildcard
+        where.push("LOWER(t.name) LIKE ? ESCAPE '!'");
+        args.push(`%${q.replace(/[!%_]/g, m => '!' + m)}%`);
+      }
+      const whereSql = where.join(' AND ');
+      const cnt = await testsDb.prepare(`SELECT COUNT(*) AS c FROM tests t LEFT JOIN apps a ON t.app_id = a.id WHERE ${whereSql}`).get(...args);
+      const total = Number(cnt ? (cnt.c ?? cnt.COUNT) : 0) || 0;
+      const totalPages = Math.max(1, Math.ceil(total / pageSize));
+      page = Math.min(page, totalPages);
+      const rows = await testsDb.prepare(`
+        SELECT t.*, COALESCE(a.name, 'TopStor') as app_name
+        FROM tests t
+        LEFT JOIN apps a ON t.app_id = a.id
+        WHERE ${whereSql}
+        ORDER BY COALESCE(t.app_id, 1), t.id
+        LIMIT ? OFFSET ?
+      `).all(...args, pageSize, (page - 1) * pageSize);
+      const totalPointsMap = await getBatchTotalPoints(rows.map(t => t.id));
+      return res.json({
+        items: rows.map(t => ({
+          ...t,
+          is_deleted: t.is_deleted ? 1 : 0,
+          locked: false,
+          isActive: false,
+          completed: false,
+          totalPoints: totalPointsMap[t.id] || 0,
+          monthlyRounds: 0,
+          maxMonthlyRounds: 8,
+          isMonthlyLocked: false
+        })),
+        total, page, pageSize, totalPages, activeTest: null, allMonthlyLocked: false
+      });
+    }
+
     if (isFullAccess) {
       let allTests;
       if (appId === 'all') {
@@ -413,8 +474,9 @@ router.get('/', authenticateToken, async (req, res) => {
           is_deleted: t.is_deleted ? 1 : 0
         })));
       }
+      const isLite = req.query.lite === 'true';
       const allTestIds = allTests.map(t => t.id);
-      const totalPointsMap = await getBatchTotalPoints(allTestIds);
+      const totalPointsMap = isLite ? {} : await getBatchTotalPoints(allTestIds);
       tests = allTests.map(t => ({
         ...t,
         is_deleted: t.is_deleted ? 1 : 0,
@@ -446,11 +508,17 @@ router.get('/', authenticateToken, async (req, res) => {
       const testIds = assigned.map(t => t.id);
 
       // Batch queries instead of N+1 loops, issued in parallel
+      // Page of tests that will actually be returned (points are only summed for these)
+      const pageTotal = assigned.length;
+      const pageTotalPages = Math.max(1, Math.ceil(pageTotal / pageSize));
+      if (wantsPaging) page = Math.min(page, pageTotalPages);
+      const pageAssigned = wantsPaging ? assigned.slice((page - 1) * pageSize, page * pageSize) : assigned;
+
       const [monthlyRoundsMap, completionMap, stepCountsMap, totalPointsMap] = await Promise.all([
         getBatchMonthlyRounds(req.user.userId, testIds),
         getBatchCompletionCounts(req.user.userId, testIds, currentRound),
         getBatchStepCounts(testIds),
-        getBatchTotalPoints(testIds)
+        getBatchTotalPoints(pageAssigned.map(t => t.id))
       ]);
 
       // Determine active test using pre-fetched monthly rounds (bypassed for API key users)
@@ -464,7 +532,18 @@ router.get('/', authenticateToken, async (req, res) => {
         const pre = appId === 'all' ? null : { assigned, maxRounds, monthlyRoundsMap, currentRound, completionMap, stepCountsMap };
         activeTestId = await getActiveTestId(req.user.userId, appId, isApiUser, pre);
       }
-      tests = assigned.map(t => {
+      if (wantsPaging) {
+        const activeRow = activeTestId ? assigned.find(t => t.id === activeTestId) : null;
+        pagingMeta = {
+          total: pageTotal,
+          page,
+          pageSize,
+          totalPages: pageTotalPages,
+          activeTest: activeRow ? { id: activeRow.id, name: activeRow.name, app_name: activeRow.app_name } : null,
+          allMonthlyLocked: !isApiUser && assigned.length > 0 && assigned.every(t => (monthlyRoundsMap[t.id] || 0) >= maxRounds)
+        };
+      }
+      tests = pageAssigned.map(t => {
         const mRounds = monthlyRoundsMap[t.id] || 0;
         const isMonthlyLocked = isApiUser ? false : (mRounds >= maxRounds);
         const isLocked = isMonthlyLocked || (t.id !== activeTestId);
@@ -483,6 +562,12 @@ router.get('/', authenticateToken, async (req, res) => {
           isMonthlyLocked: isMonthlyLocked
         };
       });
+    }
+    if (wantsPaging && pagingMeta) {
+      return res.json({ items: tests, ...pagingMeta });
+    }
+    if (wantsPaging) {
+      return res.json({ items: tests, total: tests.length, page: 1, pageSize, totalPages: 1, activeTest: null, allMonthlyLocked: false });
     }
     res.json(tests);
   } catch (error) {
@@ -868,6 +953,9 @@ router.put('/:id', authenticateToken, requireDeveloper, async (req, res) => {
 router.get('/assignments/bulk', authenticateToken, requireAdmin, async (req, res) => {
   try {
     const appId = getAppId(req);
+    // Optional ?testIds=1,2,3 limits the read to those tests (used when only one page is on screen)
+    const onlyIds = String(req.query.testIds || '').split(',').map(x => parseInt(x, 10)).filter(n => !isNaN(n));
+    const idClause = onlyIds.length ? ` AND ta.test_id IN (${onlyIds.map(() => '?').join(',')})` : '';
     let rows;
     if (appId === 'all') {
       if (isGlobalAdminUser(req.user)) {
@@ -875,7 +963,8 @@ router.get('/assignments/bulk', authenticateToken, requireAdmin, async (req, res
           SELECT ta.test_id, ta.user_id
           FROM test_assignments ta
           JOIN tests t ON ta.test_id = t.id
-        `).all();
+          WHERE 1 = 1${idClause}
+        `).all(...onlyIds);
       } else {
         const userAssigned = getUserAssignedApps(req.user);
         if (userAssigned.length === 0) {
@@ -886,8 +975,8 @@ router.get('/assignments/bulk', authenticateToken, requireAdmin, async (req, res
             SELECT ta.test_id, ta.user_id
             FROM test_assignments ta
             JOIN tests t ON ta.test_id = t.id
-            WHERE t.app_id IN (${placeholders})
-          `).all(...userAssigned);
+            WHERE t.app_id IN (${placeholders})${idClause}
+          `).all(...userAssigned, ...onlyIds);
         }
       }
     } else {
@@ -898,8 +987,8 @@ router.get('/assignments/bulk', authenticateToken, requireAdmin, async (req, res
         SELECT ta.test_id, ta.user_id
         FROM test_assignments ta
         JOIN tests t ON ta.test_id = t.id
-        WHERE t.app_id = ?
-      `).all(appId);
+        WHERE t.app_id = ?${idClause}
+      `).all(appId, ...onlyIds);
     }
     const grouped = {};
     for (const r of rows) {
@@ -1214,16 +1303,34 @@ router.get('/:id', authenticateToken, async (req, res) => {
       return res.status(403).json({ error: 'You do not have access to this test' });
     }
     
-    const steps = await testsDb.prepare(
-      `SELECT id, test_id, step_number, description, success_symptom,
+    // Optional step paging (?stepsPage=1&stepsLimit=20): only that slice is read from the DB.
+    const stepsPaged = req.query.stepsPage !== undefined || req.query.stepsLimit !== undefined;
+    const stepsLimit = Math.min(Math.max(parseInt(req.query.stepsLimit, 10) || 20, 1), 200);
+    let stepsPage = Math.max(parseInt(req.query.stepsPage, 10) || 1, 1);
+    let stepsTotal = null;
+    let stepsSql = `SELECT id, test_id, step_number, description, success_symptom,
               COALESCE(points, value, 0) AS points,
               COALESCE(value, points, 0) AS value,
               COALESCE(on_failure, 'stop') AS on_failure,
               attachment_path, attachment_name
        FROM test_steps
        WHERE test_id = ?
-       ORDER BY step_number`
-    ).all(req.params.id);
+       ORDER BY step_number`;
+    const stepsArgs = [req.params.id];
+    if (stepsPaged) {
+      const cnt = await testsDb.prepare('SELECT COUNT(*) AS c FROM test_steps WHERE test_id = ?').get(req.params.id);
+      stepsTotal = Number(cnt ? (cnt.c ?? cnt.COUNT) : 0) || 0;
+      const stepsTotalPages = Math.max(1, Math.ceil(stepsTotal / stepsLimit));
+      stepsPage = Math.min(stepsPage, stepsTotalPages);
+      stepsSql += ' LIMIT ? OFFSET ?';
+      stepsArgs.push(stepsLimit, (stepsPage - 1) * stepsLimit);
+    }
+    const steps = await testsDb.prepare(stepsSql).all(...stepsArgs);
+    if (stepsPaged) {
+      test.stepsTotal = stepsTotal;
+      test.stepsPage = stepsPage;
+      test.stepsPageSize = stepsLimit;
+    }
     
     test.steps = steps.map(s => ({
       ...s,

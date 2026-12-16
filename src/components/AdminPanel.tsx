@@ -2,6 +2,8 @@ import React, { useState, useEffect, useRef, useLayoutEffect, useMemo } from 're
 import { useAuth } from '../context/AuthContext';
 import { useApp } from '../context/AppContext';
 import ReportsView from './ReportsView';
+import Pagination, { paginate } from './Pagination';
+import { usePagedList } from './usePagedList';
 
 interface Test {
   id: number;
@@ -91,6 +93,9 @@ const AdminPanel: React.FC = () => {
   const { token, user } = useAuth();
   const [tests, setTests] = useState<Test[]>([]);
   const [manageSearch, setManageSearch] = useState('');
+  const [detailPage, setDetailPage] = useState(1);
+  // Page index for per-app test checklists (keyed e.g. 'new-3' / 'edit-3')
+  const [appTestsPage, setAppTestsPage] = useState<Record<string, number>>({});
   const [users, setUsers] = useState<User[]>([]);
   const [assignments, setAssignments] = useState<Record<number, number[]>>({});
   const [importing, setImporting] = useState(false);
@@ -524,37 +529,6 @@ const AdminPanel: React.FC = () => {
   }, [token, currentApp?.id, isAdminPanelMode, activeTab, globalTab, apps.length]);
 
   useEffect(() => {
-    if (isAdminPanelMode || !tests.length) {
-      return;
-    }
-    const aid = currentApp ? currentApp.id : 'all';
-    const headers = { Authorization: `Bearer ${token}`, 'x-app-id': String(aid) };
-
-    if (activeTab === 'manage' && Object.keys(managedSteps).length === 0) {
-      fetch(`${API_BASE}/api/tests/steps?testIds=all&appId=${aid}`, { headers })
-        .then(r => r.ok ? r.json() : null)
-        .then(stepsData => {
-          if (Array.isArray(stepsData)) {
-            const stepsMap: Record<number, TestStepAdmin[]> = {};
-            for (const entry of stepsData) {
-              stepsMap[entry.testId] = entry.steps || [];
-            }
-            setManagedSteps(stepsMap);
-          }
-        })
-        .catch(() => {});
-    } else if (activeTab === 'assign' && Object.keys(assignments).length === 0) {
-      fetch(`${API_BASE}/api/tests/assignments/bulk?appId=${aid}`, { headers })
-        .then(r => r.ok ? r.json() : null)
-        .then(assignData => {
-          if (assignData) setAssignments(assignData);
-        })
-        .catch(() => {});
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tests, currentApp?.id, isAdminPanelMode, activeTab]);
-
-  useEffect(() => {
     if (testReportInitialMount.current) {
       testReportInitialMount.current = false;
       return;
@@ -678,7 +652,8 @@ const AdminPanel: React.FC = () => {
       ? appIdToUse
       : (!isAdminPanelMode && currentApp ? currentApp.id : 'all');
     const headers = { Authorization: `Bearer ${token}`, 'x-app-id': String(aid) };
-    const res = await fetch(`${API_BASE}/api/tests?appId=${aid}`, { headers });
+    // lite: names/ids/descriptions only (no per-test step/points totals); the visible page loads its own details
+    const res = await fetch(`${API_BASE}/api/tests?appId=${aid}&lite=true`, { headers });
     if (res.ok) setTests(await res.json());
   };
 
@@ -1124,6 +1099,8 @@ const AdminPanel: React.FC = () => {
 
   const totalUnassignedCount = activeUserTests.length - totalAssignedCount;
 
+  useEffect(() => { setDetailPage(1); }, [detailUserSearch, detailUserFilter, detailUser?.id]);
+
   const filteredDetailTests = useMemo(() => {
     const raw = detailUserSearch.trim().toLowerCase();
 
@@ -1353,6 +1330,7 @@ const AdminPanel: React.FC = () => {
         data.imported.forEach((t: ImportedTest) => { nameMap[t.id] = t.name; });
         setImportNames(nameMap);
         fetchTests();
+        refreshTestLists();
         if (fileInputRef.current) fileInputRef.current.value = '';
       }
     } catch {
@@ -1375,6 +1353,7 @@ const AdminPanel: React.FC = () => {
       })));
       setImportSaveSuccess('Test names updated');
       fetchTests();
+      refreshTestLists();
     } catch {
       setImportSaveError('Failed to rename tests');
     } finally {
@@ -1397,6 +1376,63 @@ const AdminPanel: React.FC = () => {
     }
     fetchAssignmentsForTest(testId);
   };
+
+  // ---- Server-side paged test lists (20 per page, next page prefetched). Search is also run by the DB. ----
+  const pagedAid = (!isAdminPanelMode && currentApp) ? currentApp.id : 'all';
+  const [manageQ, setManageQ] = useState('');
+  useEffect(() => {
+    const h = setTimeout(() => setManageQ(manageSearch.trim()), 300);
+    return () => clearTimeout(h);
+  }, [manageSearch]);
+
+  const fetchTestPage = (deleted: boolean, q: string) => async (page: number, size: number) => {
+    const headers = { Authorization: `Bearer ${token}`, 'x-app-id': String(pagedAid) };
+    const url = `${API_BASE}/api/tests?appId=${pagedAid}&page=${page}&limit=${size}&deleted=${deleted}${q ? `&q=${encodeURIComponent(q)}` : ''}`;
+    const res = await fetch(url, { headers });
+    if (!res.ok) throw new Error(`Failed to load tests (${res.status})`);
+    const data = await res.json();
+    return { items: (data.items || []) as Test[], total: Number(data.total) || 0, totalPages: Number(data.totalPages) || 1 };
+  };
+  const manageList = usePagedList<Test>({
+    enabled: !!token && activeTab === 'manage',
+    deps: [token, pagedAid, manageQ],
+    fetchPage: fetchTestPage(false, manageQ)
+  });
+  const disabledList = usePagedList<Test>({
+    enabled: !!token && activeTab === 'disabled',
+    deps: [token, pagedAid],
+    fetchPage: fetchTestPage(true, '')
+  });
+  const assignList = usePagedList<Test>({
+    enabled: !!token && activeTab === 'assign',
+    deps: [token, pagedAid],
+    fetchPage: fetchTestPage(false, '')
+  });
+  const refreshTestLists = () => {
+    manageList.refresh();
+    disabledList.refresh();
+    assignList.refresh();
+  };
+
+  // Assignments are read only for the tests on the page being shown
+  useEffect(() => {
+    if (activeTab !== 'assign' || assignList.items.length === 0) return;
+    const ids = assignList.items.map(t => t.id).filter(id => assignments[id] === undefined);
+    if (ids.length === 0) return;
+    const headers = { Authorization: `Bearer ${token}`, 'x-app-id': String(pagedAid) };
+    fetch(`${API_BASE}/api/tests/assignments/bulk?appId=${pagedAid}&testIds=${ids.join(',')}`, { headers })
+      .then(r => r.ok ? r.json() : null)
+      .then(data => {
+        if (!data) return;
+        setAssignments(prev => {
+          const next = { ...prev };
+          ids.forEach(id => { next[id] = data[id] || []; });
+          return next;
+        });
+      })
+      .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [assignList.items, activeTab]);
 
   const handleExpandTest = (testId: number) => {
     if (assignments[testId] === undefined) {
@@ -1666,6 +1702,7 @@ const AdminPanel: React.FC = () => {
       }
       setTests(prev => prev.map(t => t.id === testId ? { ...t, name } : t));
       fetchTests();
+      refreshTestLists();
       return null;
     } catch (err: any) {
       return err?.message || 'Failed to rename test';
@@ -1676,6 +1713,7 @@ const AdminPanel: React.FC = () => {
     if (!window.confirm(`Disable test "${testName}"? It will be moved to the Disabled Tests tab and can be re-enabled at any time.`)) return;
     await fetch(`${API_BASE}/api/tests/${testId}`, { method: 'DELETE', headers: authHeaders });
     setTests(prev => prev.map(t => t.id === testId ? { ...t, is_deleted: 1 } : t));
+    refreshTestLists();
     setManagedSteps(prev => { const n = { ...prev }; delete n[testId]; return n; });
   };
 
@@ -1689,7 +1727,8 @@ const AdminPanel: React.FC = () => {
       });
       if (res.ok) {
         setTests(prev => prev.map(t => t.id === testId ? { ...t, is_deleted: 0 } : t));
-        await refreshAssignments();
+        setAssignments({});
+        refreshTestLists();
         setEnableMessage('Test enabled successfully and assigned to all users.');
         setTimeout(() => setEnableMessage(''), 4000);
       } else {
@@ -1714,7 +1753,8 @@ const AdminPanel: React.FC = () => {
       });
       if (res.ok) {
         setTests(prev => prev.map(t => ({ ...t, is_deleted: 0 })));
-        await refreshAssignments();
+        setAssignments({});
+        refreshTestLists();
         setEnableMessage('All disabled tests enabled and assigned to all users.');
         setTimeout(() => setEnableMessage(''), 4000);
       } else {
@@ -1867,6 +1907,7 @@ const AdminPanel: React.FC = () => {
       setBackupMessage(`Backup restored successfully (${data.restoredFiles} files restored).`);
       if (backupFileRef.current) backupFileRef.current.value = '';
       fetchTests();
+      refreshTestLists();
       fetchUsers();
     } catch (err: any) {
       console.error('Backup import failed:', err);
@@ -3077,7 +3118,7 @@ const AdminPanel: React.FC = () => {
                               </div>
 
                               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', gap: '0.4rem', maxHeight: '160px', overflowY: 'auto', padding: '0.2rem' }}>
-                                {appTests.map(t => {
+                                {paginate(appTests, appTestsPage[`new-${app.id}`] || 1).map(t => {
                                   const currentList = isCustomized ? customList : appTests.map(x => x.id);
                                   const isChecked = currentList.includes(t.id);
                                   return (
@@ -3096,6 +3137,12 @@ const AdminPanel: React.FC = () => {
                                   );
                                 })}
                               </div>
+                              <Pagination
+                                page={appTestsPage[`new-${app.id}`] || 1}
+                                total={appTests.length}
+                                onChange={pg => setAppTestsPage(prev => ({ ...prev, [`new-${app.id}`]: pg }))}
+                                label="tests"
+                              />
                             </div>
                           )}
                         </div>
@@ -3817,23 +3864,18 @@ const AdminPanel: React.FC = () => {
                 </button>
               )}
               <span className="admin-hint" style={{ margin: 0 }}>
-                {manageSearch.trim()
-                  ? `${tests.filter(t => !t.is_deleted && (t.name || '').toLowerCase().includes(manageSearch.trim().toLowerCase())).length} of ${tests.filter(t => !t.is_deleted).length} tests`
-                  : `${tests.filter(t => !t.is_deleted).length} tests`}
+                {manageList.loading ? 'Searching...' : (manageQ ? `${manageList.total} match${manageList.total === 1 ? '' : 'es'}` : `${manageList.total} tests`)}
               </span>
             </div>
-            {tests.filter(t => !t.is_deleted && (t.name || '').toLowerCase().includes(manageSearch.trim().toLowerCase())).length === 0 && (
-              <p className="admin-hint">No tests match "{manageSearch}".</p>
+            {!manageList.loading && manageList.items.length === 0 && (
+              <p className="admin-hint">No tests match "{manageQ}".</p>
             )}
             <div className="assignment-list">
-              {tests.filter(t => !t.is_deleted && (t.name || '').toLowerCase().includes(manageSearch.trim().toLowerCase())).map(test => (
+              {manageList.items.map(test => (
                 <ManageTestRow
                   key={test.id}
                   test={test}
-                  steps={managedSteps[test.id]}
-                  loading={loadingSteps.has(test.id)}
                   authHeaders={authHeaders}
-                  onExpand={() => fetchTestSteps(test.id)}
                   onSaveStep={(step) => saveStep(test.id, step)}
                   onDeleteStep={(stepId) => deleteStep(test.id, stepId)}
                   onAddStep={(payload) => addStep(test.id, payload)}
@@ -3845,6 +3887,7 @@ const AdminPanel: React.FC = () => {
                 />
               ))}
             </div>
+            <Pagination page={manageList.page} total={manageList.total} pageSize={manageList.pageSize} onChange={manageList.setPage} busy={manageList.loading} label="tests" />
             </>
           )}
         </div>
@@ -3880,7 +3923,7 @@ const AdminPanel: React.FC = () => {
             </div>
           ) : (
             <div className="assignment-list">
-              {tests.filter(t => t.is_deleted).map(test => {
+              {disabledList.items.map(test => {
                 const stepCount = managedSteps[test.id] ? managedSteps[test.id].filter(s => Number(s.points) !== -1 && Number(s.value) !== -1).length : null;
                 const totalPts = test.totalPoints ?? (managedSteps[test.id] ? managedSteps[test.id].reduce((sum, s) => sum + (Number(s.points) > 0 ? Number(s.points) : 0), 0) : 0);
                 const isEnabling = enablingTestId === test.id;
@@ -3910,6 +3953,7 @@ const AdminPanel: React.FC = () => {
               })}
             </div>
           )}
+          <Pagination page={disabledList.page} total={disabledList.total} pageSize={disabledList.pageSize} onChange={disabledList.setPage} busy={disabledList.loading} label="tests" />
         </div>
       )}
 
@@ -3920,7 +3964,7 @@ const AdminPanel: React.FC = () => {
             <p>No tests available. Upload an Excel file first.</p>
           ) : (
             <div className="assignment-list">
-              {tests.filter(t => !t.is_deleted).map(test => (
+              {assignList.items.map(test => (
                 <AssignmentRow
                   key={test.id}
                   test={test}
@@ -3932,6 +3976,7 @@ const AdminPanel: React.FC = () => {
               ))}
             </div>
           )}
+          <Pagination page={assignList.page} total={assignList.total} pageSize={assignList.pageSize} onChange={assignList.setPage} busy={assignList.loading} label="tests" />
         </div>
       )}
 
@@ -4548,7 +4593,7 @@ const AdminPanel: React.FC = () => {
                       disabled={detailUserBatchLoading || filteredDetailTests.length === 0 || filteredDetailTests.every(t => detailUserAssignments[t.id])}
                       title="Assign all currently visible tests"
                     >
-                      {detailUserBatchLoading ? 'Updating...' : `Assign Visible (${filteredDetailTests.filter(t => !detailUserAssignments[t.id]).length})`}
+                      {detailUserBatchLoading ? 'Updating...' : `Assign All Filtered (${filteredDetailTests.filter(t => !detailUserAssignments[t.id]).length})`}
                     </button>
                     <button
                       type="button"
@@ -4558,7 +4603,7 @@ const AdminPanel: React.FC = () => {
                       disabled={detailUserBatchLoading || filteredDetailTests.length === 0 || filteredDetailTests.every(t => !detailUserAssignments[t.id])}
                       title="Unassign all currently visible tests"
                     >
-                      {detailUserBatchLoading ? 'Updating...' : `Unassign Visible (${filteredDetailTests.filter(t => detailUserAssignments[t.id]).length})`}
+                      {detailUserBatchLoading ? 'Updating...' : `Unassign All Filtered (${filteredDetailTests.filter(t => detailUserAssignments[t.id]).length})`}
                     </button>
                   </div>
                 </div>
@@ -4594,6 +4639,7 @@ const AdminPanel: React.FC = () => {
                     </button>
                   </div>
                 ) : (
+                  <>
                   <table className="manage-tests-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.88rem' }}>
                     <thead style={{ position: 'sticky', top: 0, zIndex: 5 }}>
                       <tr>
@@ -4609,7 +4655,7 @@ const AdminPanel: React.FC = () => {
                               }
                             }}
                             onChange={e => handleBatchToggleAssignments(e.target.checked)}
-                            title={filteredDetailTests.every(t => detailUserAssignments[t.id]) ? 'Unassign all visible' : 'Assign all visible'}
+                            title={filteredDetailTests.every(t => detailUserAssignments[t.id]) ? 'Unassign all filtered tests (all pages)' : 'Assign all filtered tests (all pages)'}
                             style={{ width: '16px', height: '16px', cursor: 'pointer', accentColor: '#10b981' }}
                           />
                         </th>
@@ -4619,7 +4665,7 @@ const AdminPanel: React.FC = () => {
                       </tr>
                     </thead>
                     <tbody>
-                      {filteredDetailTests.map(t => {
+                      {paginate(filteredDetailTests, detailPage).map(t => {
                         const isAssigned = Boolean(detailUserAssignments[t.id]);
                         return (
                           <tr
@@ -4700,6 +4746,8 @@ const AdminPanel: React.FC = () => {
                       })}
                     </tbody>
                   </table>
+                  <Pagination page={detailPage} total={filteredDetailTests.length} onChange={setDetailPage} label="tests" />
+                  </>
                 )}
               </div>
 
@@ -5021,8 +5069,9 @@ const AdminPanel: React.FC = () => {
                           {appTests.length === 0 ? (
                             <p className="admin-hint" style={{ margin: 0 }}>No active tests in this application.</p>
                           ) : (
+                            <>
                             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: '0.5rem', maxHeight: '180px', overflowY: 'auto', padding: '0.25rem' }}>
-                              {appTests.map(t => {
+                              {paginate(appTests, appTestsPage[`edit-${app.id}`] || 1).map(t => {
                                 const currentList = isCustomized ? customList : appTests.map(x => x.id);
                                 const isChecked = currentList.includes(t.id);
                                 return (
@@ -5055,6 +5104,13 @@ const AdminPanel: React.FC = () => {
                                 );
                               })}
                             </div>
+                            <Pagination
+                              page={appTestsPage[`edit-${app.id}`] || 1}
+                              total={appTests.length}
+                              onChange={pg => setAppTestsPage(prev => ({ ...prev, [`edit-${app.id}`]: pg }))}
+                              label="tests"
+                            />
+                            </>
                           )}
                         </div>
                       )}
@@ -5297,13 +5353,10 @@ const AutoResizeTextarea: React.FC<AutoResizeTextareaProps> = ({
 
 interface ManageTestRowProps {
   test: Test;
-  steps: TestStepAdmin[] | undefined;
-  loading: boolean;
   authHeaders: Record<string, string>;
-  onExpand: () => void;
-  onSaveStep: (step: TestStepAdmin) => void;
-  onDeleteStep: (stepId: number) => void;
-  onAddStep: (payload: { afterStepNumber: number | null; description: string; success_symptom: string; points: number; on_failure: string; attachmentFile?: File | null }) => void;
+  onSaveStep: (step: TestStepAdmin) => Promise<void> | void;
+  onDeleteStep: (stepId: number) => Promise<void> | void;
+  onAddStep: (payload: { afterStepNumber: number | null; description: string; success_symptom: string; points: number; on_failure: string; attachmentFile?: File | null }) => Promise<void> | void;
   onUploadAttachment: (stepId: number, file: File) => Promise<void>;
   onRemoveAttachment: (stepId: number) => Promise<void>;
   onDelete: () => void;
@@ -5311,8 +5364,21 @@ interface ManageTestRowProps {
   onRename: (name: string) => Promise<string | null>;
 }
 
-const ManageTestRow: React.FC<ManageTestRowProps> = ({ test, steps, loading, authHeaders, onExpand, onSaveStep, onDeleteStep, onAddStep, onUploadAttachment, onRemoveAttachment, onDelete, canRename, onRename }) => {
+const ManageTestRow: React.FC<ManageTestRowProps> = ({ test, authHeaders, onSaveStep, onDeleteStep, onAddStep, onUploadAttachment, onRemoveAttachment, onDelete, canRename, onRename }) => {
   const [open, setOpen] = useState(false);
+  // Steps are read from the DB 20 at a time, only once the test is expanded, with the next page prefetched.
+  const stepsPaged = usePagedList<TestStepAdmin>({
+    pageSize: 20,
+    enabled: open,
+    deps: [test.id],
+    fetchPage: async (page, size) => {
+      const res = await fetch(`${API_BASE}/api/tests/${test.id}?stepsPage=${page}&stepsLimit=${size}`, { headers: authHeaders });
+      if (!res.ok) throw new Error(`Failed to load steps (${res.status})`);
+      const data = await res.json();
+      const total = Number(data.stepsTotal) || 0;
+      return { items: data.steps || [], total, totalPages: Math.max(1, Math.ceil(total / size)) };
+    }
+  });
   const [renaming, setRenaming] = useState(false);
   const [renameValue, setRenameValue] = useState('');
   const [renameSaving, setRenameSaving] = useState(false);
@@ -5342,7 +5408,6 @@ const ManageTestRow: React.FC<ManageTestRowProps> = ({ test, steps, loading, aut
   const [adding, setAdding] = useState(false);
 
   const handleToggle = () => {
-    if (!open) onExpand();
     setOpen(o => !o);
   };
 
@@ -5350,6 +5415,7 @@ const ManageTestRow: React.FC<ManageTestRowProps> = ({ test, steps, loading, aut
     setUploadingStepId(stepId);
     try {
       await onUploadAttachment(stepId, file);
+      await stepsPaged.refresh();
     } finally {
       setUploadingStepId(null);
     }
@@ -5366,11 +5432,11 @@ const ManageTestRow: React.FC<ManageTestRowProps> = ({ test, steps, loading, aut
   const setDraft = (step: TestStepAdmin, patch: Partial<{ description: string; success_symptom: string; points: string; on_failure: string }>) =>
     setDrafts(prev => ({ ...prev, [step.id]: { ...getDraft(step), ...patch } }));
 
-  const handleSave = (step: TestStepAdmin) => {
+  const handleSave = async (step: TestStepAdmin) => {
     const d = getDraft(step);
     const rawPts = d.points;
     const pts = isNaN(Number(rawPts)) ? 0 : Number(rawPts);
-    onSaveStep({
+    await onSaveStep({
       ...step,
       description: d.description,
       success_symptom: d.success_symptom.trim() || 'N/A',
@@ -5378,6 +5444,8 @@ const ManageTestRow: React.FC<ManageTestRowProps> = ({ test, steps, loading, aut
       points: pts,
       on_failure: d.on_failure
     });
+    setDrafts(prev => { const n = { ...prev }; delete n[step.id]; return n; });
+    await stepsPaged.refresh();
   };
 
   const handleAdd = async (e: React.FormEvent) => {
@@ -5402,23 +5470,22 @@ const ManageTestRow: React.FC<ManageTestRowProps> = ({ test, steps, loading, aut
       setInsertAfter('end');
       setNewAttachmentFile(null);
       if (newAttachmentInputRef.current) newAttachmentInputRef.current.value = '';
+      await stepsPaged.refresh();
     } finally {
       setAdding(false);
     }
   };
 
-  const sortedSteps = steps ? steps.slice().sort((a, b) => a.step_number - b.step_number) : steps;
+  const sortedSteps = stepsPaged.items;
 
   const downloadStepsCsv = async () => {
     try {
-      let currentSteps = sortedSteps;
-      if (!currentSteps || currentSteps.length === 0) {
-        const res = await fetch(`${API_BASE}/api/tests/${test.id}`, { headers: authHeaders });
-        if (!res.ok) return;
-        const data = await res.json();
-        currentSteps = (data.steps || []).slice().sort((a: any, b: any) => a.step_number - b.step_number);
-      }
-      if (!currentSteps || currentSteps.length === 0) return;
+      // The CSV needs every step, so read them all in one request, only when the button is clicked.
+      const res = await fetch(`${API_BASE}/api/tests/${test.id}`, { headers: authHeaders });
+      if (!res.ok) return;
+      const data = await res.json();
+      const currentSteps = (data.steps || []).slice().sort((a: any, b: any) => a.step_number - b.step_number);
+      if (currentSteps.length === 0) return;
 
       const header = 'Step #,Description,Success Symptom,Points';
       const rows = currentSteps.map((s: any) => {
@@ -5481,10 +5548,8 @@ const ManageTestRow: React.FC<ManageTestRowProps> = ({ test, steps, loading, aut
           </button>
         )}
         <span className="assignment-summary">
-          {steps !== undefined ? `${steps.filter(s => Number(s.points) !== -1 && Number(s.value) !== -1).length} step(s)` : ''}
-          {steps !== undefined && steps.length > 0
-            ? ` • ${steps.reduce((sum, s) => sum + (Number(s.points) > 0 ? Number(s.points) : (Number(s.value) > 0 ? Number(s.value) : 0)), 0)} pts`
-            : (test.totalPoints !== undefined && test.totalPoints > 0 ? ` • ${test.totalPoints} pts` : '')}
+          {open && stepsPaged.total > 0 ? `${stepsPaged.total} step(s)` : ''}
+          {test.totalPoints !== undefined && test.totalPoints > 0 ? `${open && stepsPaged.total > 0 ? ' • ' : ''}${test.totalPoints} pts` : ''}
         </span>
         <button
           className="btn-icon"
@@ -5504,11 +5569,12 @@ const ManageTestRow: React.FC<ManageTestRowProps> = ({ test, steps, loading, aut
       </div>
       {open && (
         <div className="manage-steps-body">
-          {loading ? (
+          {stepsPaged.loading && sortedSteps.length === 0 ? (
             <p className="admin-hint">Loading steps...</p>
-          ) : !sortedSteps || sortedSteps.length === 0 ? (
+          ) : sortedSteps.length === 0 ? (
             <p className="admin-hint">No steps found.</p>
           ) : (
+            <>
             <table className="manage-steps-table">
               <thead>
                 <tr>
@@ -5577,7 +5643,7 @@ const ManageTestRow: React.FC<ManageTestRowProps> = ({ test, steps, loading, aut
                               type="button"
                               className="btn-icon-remove"
                               title="Remove reference file"
-                              onClick={() => onRemoveAttachment(step.id)}
+                              onClick={async () => { await onRemoveAttachment(step.id); await stepsPaged.refresh(); }}
                             >
                               ✕
                             </button>
@@ -5621,20 +5687,22 @@ const ManageTestRow: React.FC<ManageTestRowProps> = ({ test, steps, loading, aut
                       </td>
                       <td className="step-actions-cell">
                         <button className="btn-secondary" onClick={() => handleSave(step)}>Save</button>
-                        <button className="btn-danger" onClick={() => onDeleteStep(step.id)}>Delete</button>
+                        <button className="btn-danger" onClick={async () => { await onDeleteStep(step.id); await stepsPaged.refresh(); }}>Delete</button>
                       </td>
                     </tr>
                   );
                 })}
               </tbody>
             </table>
+            <Pagination page={stepsPaged.page} total={stepsPaged.total} pageSize={stepsPaged.pageSize} onChange={stepsPaged.setPage} busy={stepsPaged.loading} label="steps" />
+            </>
           )}
 
           <form onSubmit={handleAdd} className="add-step-form">
             <div className="add-step-header-row">
               <h4>Add Step</h4>
               <div className="add-step-insert-row">
-                <label>Insert after:</label>
+                <label>Insert after (steps on this page):</label>
                 <select value={insertAfter} onChange={e => setInsertAfter(e.target.value)}>
                   <option value="end">At the end</option>
                   {sortedSteps && sortedSteps.map(s => (

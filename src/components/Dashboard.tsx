@@ -1,7 +1,9 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useApp } from '../context/AppContext';
+import Pagination from './Pagination';
+import { usePagedList } from './usePagedList';
 
 interface Test {
   id: number;
@@ -29,8 +31,6 @@ const Dashboard: React.FC = () => {
   const { token, user } = useAuth();
   const { currentApp } = useApp();
   const navigate = useNavigate();
-  const [tests, setTests] = useState<Test[]>([]);
-  const [loading, setLoading] = useState(true);
   const [monthEarned, setMonthEarned] = useState<number | null>(null);
   const [currentVersionId, setCurrentVersionId] = useState<number | null>(null);
   const [warnings, setWarnings] = useState<UserWarning[]>([]);
@@ -44,36 +44,32 @@ const Dashboard: React.FC = () => {
     'x-app-id': String(targetAppId)
   }), [token, targetAppId]);
 
-  useEffect(() => {
-    // Check sessionStorage cache to avoid refetching on rapid tab toggles
-    const cacheKeyTests = `qc_dashboard_tests_${targetAppId}`;
-    const cacheKeySummary = `qc_dashboard_summary_${targetAppId}`;
-    const cacheKeyWarnings = `qc_dashboard_warnings_${targetAppId}`;
-    const cacheKeyTime = `qc_dashboard_time_${targetAppId}`;
-
-    const cachedTests = sessionStorage.getItem(cacheKeyTests);
-    const cachedSummary = sessionStorage.getItem(cacheKeySummary);
-    const cachedWarnings = sessionStorage.getItem(cacheKeyWarnings);
-    const cachedTime = sessionStorage.getItem(cacheKeyTime);
-    const now = Date.now();
-
-    if (cachedTests && cachedTime && (now - Number(cachedTime) < 30000)) {
-      try {
-        setTests(JSON.parse(cachedTests));
-        if (cachedSummary !== null) setMonthEarned(JSON.parse(cachedSummary));
-        if (cachedWarnings !== null) setWarnings(JSON.parse(cachedWarnings));
-        setLoading(false);
-      } catch {
-        fetchTests(targetAppId);
-        fetchSummary(targetAppId);
-        fetchWarnings(targetAppId);
-      }
-    } else {
-      setLoading(true);
-      fetchTests(targetAppId);
-      fetchSummary(targetAppId);
-      fetchWarnings(targetAppId);
+  // Tests are read from the DB one page (20) at a time; the next page is prefetched in the background.
+  const paged = usePagedList<Test, { activeTest: { id: number; name: string; app_name?: string } | null; allMonthlyLocked: boolean }>({
+    pageSize: 20,
+    enabled: !!token,
+    deps: [token, targetAppId],
+    fetchPage: async (page, size) => {
+      const res = await fetch(`${API_BASE}/api/tests?appId=${targetAppId}&page=${page}&limit=${size}`, { headers: authHeaders });
+      if (!res.ok) throw new Error(`Failed to load tests (${res.status})`);
+      const data = await res.json();
+      return {
+        items: data.items || [],
+        total: data.total || 0,
+        totalPages: data.totalPages || 1,
+        meta: { activeTest: data.activeTest || null, allMonthlyLocked: !!data.allMonthlyLocked }
+      };
     }
+  });
+  const tests = paged.items;
+  const loading = paged.loading && paged.items.length === 0;
+  const refreshRef = useRef(paged.refresh);
+  refreshRef.current = paged.refresh;
+
+  useEffect(() => {
+    // Tests load through usePagedList above; points summary and warnings are small single reads.
+    fetchSummary(targetAppId);
+    fetchWarnings(targetAppId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token, targetAppId]);
 
@@ -91,13 +87,8 @@ const Dashboard: React.FC = () => {
             setCurrentVersionId(vid);
           }
         }
-        const testsRes = await fetch(`${API_BASE}/api/tests?appId=${targetAppId}`, { headers });
-        if (testsRes.ok && mounted) {
-          const testsData = await testsRes.json();
-          setTests(testsData);
-          sessionStorage.setItem(`qc_dashboard_tests_${targetAppId}`, JSON.stringify(testsData));
-          sessionStorage.setItem(`qc_dashboard_time_${targetAppId}`, String(Date.now()));
-        }
+        // Re-read only the page on screen (plus its read-ahead page), never the whole list
+        if (mounted) await refreshRef.current();
       } catch (err) {
         console.error('Failed to poll current version and tests:', err);
       }
@@ -106,26 +97,6 @@ const Dashboard: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token, currentVersionId, targetAppId]);
 
-  const fetchTests = async (appIdToUse = targetAppId) => {
-    try {
-      const headers = { Authorization: `Bearer ${token}`, 'x-app-id': String(appIdToUse) };
-      const response = await fetch(`${API_BASE}/api/tests?appId=${appIdToUse}`, {
-        headers
-      });
-
-      if (response.ok) {
-        const data = await response.json();
-        setTests(data);
-        sessionStorage.setItem(`qc_dashboard_tests_${appIdToUse}`, JSON.stringify(data));
-        sessionStorage.setItem(`qc_dashboard_time_${appIdToUse}`, String(Date.now()));
-      }
-    } catch (error) {
-      console.error('Error fetching tests:', error);
-    } finally {
-      setLoading(false);
-    }
-  };
-
   const fetchSummary = async (appIdToUse = targetAppId) => {
     try {
       const headers = { Authorization: `Bearer ${token}`, 'x-app-id': String(appIdToUse) };
@@ -133,7 +104,6 @@ const Dashboard: React.FC = () => {
       if (res.ok) {
         const data = await res.json();
         setMonthEarned(data.monthEarned);
-        sessionStorage.setItem(`qc_dashboard_summary_${appIdToUse}`, JSON.stringify(data.monthEarned));
       }
     } catch (error) {
       console.error('Error fetching points summary:', error);
@@ -147,7 +117,6 @@ const Dashboard: React.FC = () => {
       if (res.ok) {
         const data = await res.json();
         setWarnings(data.warnings || []);
-        sessionStorage.setItem(`qc_dashboard_warnings_${appIdToUse}`, JSON.stringify(data.warnings || []));
       }
     } catch (error) {
       console.error('Error fetching warnings:', error);
@@ -156,7 +125,7 @@ const Dashboard: React.FC = () => {
 
   if (loading) return <div>Loading tests...</div>;
 
-  if (tests.length === 0) {
+  if (paged.total === 0 && !paged.loading) {
     return (
       <div className='dashboard-empty'>
         <h2>No Tests Available</h2>
@@ -166,7 +135,7 @@ const Dashboard: React.FC = () => {
     );
   }
 
-  const allMonthlyTestsLocked = !user?.isAdmin && !user?.isApiKey && tests.length > 0 && tests.every(t => t.isMonthlyLocked);
+  const allMonthlyTestsLocked = !user?.isAdmin && !user?.isApiKey && paged.total > 0 && !!paged.meta?.allMonthlyLocked;
 
   const handleCardClick = (test: Test) => {
     if (test.locked) return;
@@ -175,8 +144,8 @@ const Dashboard: React.FC = () => {
   };
 
   const handleContinue = () => {
-    const activeTest = tests.find(t => t.isActive);
-    if (activeTest && !activeTest.locked && !user?.isSuspended) {
+    const activeTest = paged.meta?.activeTest;
+    if (activeTest && !user?.isSuspended) {
       navigate(`/test/${activeTest.id}`);
     }
   };
@@ -255,8 +224,8 @@ const Dashboard: React.FC = () => {
         Points earned this month: <strong>{monthEarned !== null ? monthEarned : '—'}</strong>
       </div>
       {(() => {
-        const activeTest = tests.find(t => t.isActive);
-        if (!activeTest || activeTest.locked || user?.isSuspended) return null;
+        const activeTest = paged.meta?.activeTest;
+        if (!activeTest || user?.isSuspended) return null;
         return (
           <button className='btn btn-continue' onClick={handleContinue} style={{ marginBottom: '1rem' }}>
             Continue {activeTest.name} {activeTest.app_name ? `(${activeTest.app_name})` : ''} →
@@ -324,6 +293,7 @@ const Dashboard: React.FC = () => {
           </div>
         ))}
       </div>
+      <Pagination page={paged.page} total={paged.total} pageSize={paged.pageSize} onChange={paged.setPage} busy={paged.loading} label="tests" />
     </div>
   );
 };
