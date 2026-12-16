@@ -4,7 +4,7 @@ const bcrypt = require('bcryptjs');
 const { usersDb, testsDb, getRound, cache } = require('../db/db');
 const { authenticateToken, requireAdmin, requireDeveloper } = require('../middleware/auth');
 const { dataDir } = require('../utils/dataDir');
-const { isGlobalAdminUser, getUserAssignedApps, getAppId } = require('../utils/appContext');
+const { isGlobalAdminUser, getUserAssignedApps, getAppId, canUserAccessApp } = require('../utils/appContext');
 const fs = require('fs');
 const path = require('path');
 
@@ -754,6 +754,13 @@ router.post('/:id/generate-key', authenticateToken, requireAdmin, async (req, re
 
     const { name, role, appId } = req.body || {};
     const targetAppId = parseInt(appId || req.headers['x-app-id'], 10) || 1;
+
+    if (!canUserAccessApp(req.user, targetAppId)) {
+      return res.status(403).json({ error: 'You do not have access to this application' });
+    }
+    if (user.username === 'admin' && !isGlobalAdminUser(req.user)) {
+      return res.status(403).json({ error: 'Only the global administrator can manage keys for this account' });
+    }
 
     // Ensure user has access to target application
     await testsDb.prepare('INSERT OR IGNORE INTO user_apps (user_id, app_id) VALUES (?, ?)').run(user.id, targetAppId);

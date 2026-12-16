@@ -2235,7 +2235,7 @@ const AdminPanel: React.FC = () => {
   const handleGenerateKeyForUser = async (u: User) => {
     try {
       const userRole = u.is_admin ? 'admin' : (u.user_groups || []).includes('developers') ? 'developer' : 'tester';
-      const targetAppId = (!isAdminPanelMode && currentApp) ? currentApp.id : 1;
+      const targetAppId = (!isAdminPanelMode && currentApp) ? currentApp.id : ((u.assigned_apps && u.assigned_apps[0]) || 1);
       const res = await fetch(`${API_BASE}/api/users/${u.id}/generate-key`, {
         method: 'POST',
         headers: { ...authHeaders, 'Content-Type': 'application/json' },
@@ -3168,7 +3168,7 @@ const AdminPanel: React.FC = () => {
                               <span className="user-summary-badge" style={{ color: 'var(--text-muted)' }}>No Apps</span>
                             )
                           )}
-                          {!u.is_admin && hasActiveKey && (
+                          {u.username !== 'admin' && hasActiveKey && (
                             <span className="user-summary-badge" style={{ background: 'rgba(72, 187, 120, 0.15)', color: '#48bb78', border: '1px solid rgba(72, 187, 120, 0.4)' }} title={`Active Key: ${userActiveKeys[0].key_prefix}`}>
                               🔑 {userActiveKeys[0].key_prefix}
                             </span>
@@ -3185,7 +3185,7 @@ const AdminPanel: React.FC = () => {
                           >
                             <span>📱</span> Apps & Tests
                           </button>
-                          {!u.is_admin && hasActiveKey && (
+                          {u.username !== 'admin' && hasActiveKey && (
                             <button
                               type="button"
                               className="btn-danger"
@@ -3196,7 +3196,7 @@ const AdminPanel: React.FC = () => {
                               Revoke Key
                             </button>
                           )}
-                          {!u.is_admin && (
+                          {u.username !== 'admin' && (
                             <button
                               type="button"
                               className="btn-secondary"
@@ -3659,7 +3659,7 @@ const AdminPanel: React.FC = () => {
                       </div>
                     </div>
                     <div className="user-row-summary">
-                      {!u.is_admin && (hasActiveKey ? (
+                      {u.username !== 'admin' && (hasActiveKey ? (
                         <span
                           className="user-summary-badge"
                           style={{ background: 'rgba(72, 187, 120, 0.15)', color: '#48bb78', border: '1px solid rgba(72, 187, 120, 0.4)' }}
@@ -3688,7 +3688,7 @@ const AdminPanel: React.FC = () => {
                       ) : null}
                     </div>
                     <div className="user-row-actions">
-                      {!u.is_admin && hasActiveKey && (
+                      {u.username !== 'admin' && hasActiveKey && (
                         <button
                           type="button"
                           className="btn-danger"
@@ -3699,7 +3699,7 @@ const AdminPanel: React.FC = () => {
                           Revoke Key
                         </button>
                       )}
-                      {!u.is_admin && (
+                      {u.username !== 'admin' && (
                         <button
                           type="button"
                           className="btn-secondary"
