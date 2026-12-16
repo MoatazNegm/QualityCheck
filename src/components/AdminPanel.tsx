@@ -1648,6 +1648,29 @@ const AdminPanel: React.FC = () => {
     }
   };
 
+  // Only administrators (not plain developers/testers) see the rename control
+  const isAppAdmin = !!(user?.isAdmin || user?.userGroups?.includes('admins'));
+
+  // Rename an already-uploaded test. Returns an error message, or null on success.
+  const handleRenameTest = async (testId: number, name: string): Promise<string | null> => {
+    try {
+      const res = await fetch(`${API_BASE}/api/tests/${testId}`, {
+        method: 'PUT',
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name })
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        return data.error || 'Failed to rename test';
+      }
+      setTests(prev => prev.map(t => t.id === testId ? { ...t, name } : t));
+      fetchTests();
+      return null;
+    } catch (err: any) {
+      return err?.message || 'Failed to rename test';
+    }
+  };
+
   const handleDisableTest = async (testId: number, testName: string) => {
     if (!window.confirm(`Disable test "${testName}"? It will be moved to the Disabled Tests tab and can be re-enabled at any time.`)) return;
     await fetch(`${API_BASE}/api/tests/${testId}`, { method: 'DELETE', headers: authHeaders });
@@ -3792,6 +3815,8 @@ const AdminPanel: React.FC = () => {
                   onUploadAttachment={(stepId, file) => uploadStepAttachment(test.id, stepId, file)}
                   onRemoveAttachment={(stepId) => removeStepAttachment(test.id, stepId)}
                   onDelete={() => handleDisableTest(test.id, test.name)}
+                  canRename={isAppAdmin}
+                  onRename={(name) => handleRenameTest(test.id, name)}
                 />
               ))}
             </div>
@@ -5256,10 +5281,27 @@ interface ManageTestRowProps {
   onUploadAttachment: (stepId: number, file: File) => Promise<void>;
   onRemoveAttachment: (stepId: number) => Promise<void>;
   onDelete: () => void;
+  canRename: boolean;
+  onRename: (name: string) => Promise<string | null>;
 }
 
-const ManageTestRow: React.FC<ManageTestRowProps> = ({ test, steps, loading, authHeaders, onExpand, onSaveStep, onDeleteStep, onAddStep, onUploadAttachment, onRemoveAttachment, onDelete }) => {
+const ManageTestRow: React.FC<ManageTestRowProps> = ({ test, steps, loading, authHeaders, onExpand, onSaveStep, onDeleteStep, onAddStep, onUploadAttachment, onRemoveAttachment, onDelete, canRename, onRename }) => {
   const [open, setOpen] = useState(false);
+  const [renaming, setRenaming] = useState(false);
+  const [renameValue, setRenameValue] = useState('');
+  const [renameSaving, setRenameSaving] = useState(false);
+  const [renameError, setRenameError] = useState('');
+
+  const submitRename = async () => {
+    const trimmed = renameValue.trim();
+    if (!trimmed) { setRenameError('Name is required'); return; }
+    if (trimmed === test.name) { setRenaming(false); return; }
+    setRenameSaving(true);
+    setRenameError('');
+    const err = await onRename(trimmed);
+    setRenameSaving(false);
+    if (err) setRenameError(err); else setRenaming(false);
+  };
   const [drafts, setDrafts] = useState<Record<number, { description: string; success_symptom: string; points: string; on_failure: string }>>({});
   const [uploadingStepId, setUploadingStepId] = useState<number | null>(null);
 
@@ -5378,7 +5420,40 @@ const ManageTestRow: React.FC<ManageTestRowProps> = ({ test, steps, loading, aut
   return (
     <div className="assignment-row">
       <div className="assignment-header" onClick={handleToggle}>
-        <span className="test-name">{test.name}</span>
+        {renaming ? (
+          <span className="test-name" style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flex: 1 }} onClick={e => e.stopPropagation()}>
+            <input
+              className="user-input"
+              autoFocus
+              value={renameValue}
+              disabled={renameSaving}
+              style={{ flex: 1, minWidth: '180px' }}
+              onChange={e => setRenameValue(e.target.value)}
+              onKeyDown={e => {
+                if (e.key === 'Enter') submitRename();
+                if (e.key === 'Escape') { setRenaming(false); setRenameError(''); }
+              }}
+            />
+            <button type="button" className="btn" style={{ padding: '0.25rem 0.65rem' }} disabled={renameSaving} onClick={submitRename}>
+              {renameSaving ? 'Saving...' : 'Save'}
+            </button>
+            <button type="button" className="btn-secondary" style={{ padding: '0.25rem 0.65rem' }} disabled={renameSaving} onClick={() => { setRenaming(false); setRenameError(''); }}>
+              Cancel
+            </button>
+            {renameError && <span style={{ color: '#f87171', fontSize: '0.8rem' }}>{renameError}</span>}
+          </span>
+        ) : (
+          <span className="test-name">{test.name}</span>
+        )}
+        {canRename && !renaming && (
+          <button
+            className="btn-icon"
+            title="Rename this test"
+            onClick={e => { e.stopPropagation(); setRenameValue(test.name); setRenameError(''); setRenaming(true); }}
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+          </button>
+        )}
         <span className="assignment-summary">
           {steps !== undefined ? `${steps.filter(s => Number(s.points) !== -1 && Number(s.value) !== -1).length} step(s)` : ''}
           {steps !== undefined && steps.length > 0
