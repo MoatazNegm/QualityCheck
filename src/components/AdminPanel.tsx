@@ -90,6 +90,7 @@ async function gzipString(text: string): Promise<Uint8Array> {
 const AdminPanel: React.FC = () => {
   const { token, user } = useAuth();
   const [tests, setTests] = useState<Test[]>([]);
+  const [manageSearch, setManageSearch] = useState('');
   const [users, setUsers] = useState<User[]>([]);
   const [assignments, setAssignments] = useState<Record<number, number[]>>({});
   const [importing, setImporting] = useState(false);
@@ -3800,8 +3801,32 @@ const AdminPanel: React.FC = () => {
           {tests.filter(t => !t.is_deleted).length === 0 ? (
             <p>No tests available. Upload an Excel file first.</p>
           ) : (
+            <>
+            <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', margin: '0.75rem 0' }}>
+              <input
+                type="text"
+                className="user-input"
+                placeholder="Search tests by any part of the name..."
+                value={manageSearch}
+                onChange={e => setManageSearch(e.target.value)}
+                style={{ flex: '1 1 320px', maxWidth: '480px' }}
+              />
+              {manageSearch && (
+                <button type="button" className="btn-secondary" style={{ padding: '0.3rem 0.7rem' }} onClick={() => setManageSearch('')}>
+                  Clear
+                </button>
+              )}
+              <span className="admin-hint" style={{ margin: 0 }}>
+                {manageSearch.trim()
+                  ? `${tests.filter(t => !t.is_deleted && (t.name || '').toLowerCase().includes(manageSearch.trim().toLowerCase())).length} of ${tests.filter(t => !t.is_deleted).length} tests`
+                  : `${tests.filter(t => !t.is_deleted).length} tests`}
+              </span>
+            </div>
+            {tests.filter(t => !t.is_deleted && (t.name || '').toLowerCase().includes(manageSearch.trim().toLowerCase())).length === 0 && (
+              <p className="admin-hint">No tests match "{manageSearch}".</p>
+            )}
             <div className="assignment-list">
-              {tests.filter(t => !t.is_deleted).map(test => (
+              {tests.filter(t => !t.is_deleted && (t.name || '').toLowerCase().includes(manageSearch.trim().toLowerCase())).map(test => (
                 <ManageTestRow
                   key={test.id}
                   test={test}
@@ -3820,6 +3845,7 @@ const AdminPanel: React.FC = () => {
                 />
               ))}
             </div>
+            </>
           )}
         </div>
       )}
