@@ -820,6 +820,19 @@ router.post('/import', authenticateToken, requireDeveloper, upload.single('file'
   }
 });
 
+// True if another test (active or disabled) in the SAME application already uses this name.
+// Comparison is case-insensitive and ignores surrounding whitespace. Scope is the app, not the platform.
+async function isDuplicateTestName(appId, name, excludeTestId = null) {
+  const row = await testsDb.prepare(`
+    SELECT id FROM tests
+    WHERE COALESCE(app_id, 1) = ?
+      AND LOWER(TRIM(name)) = LOWER(TRIM(?))
+      AND id != ?
+    LIMIT 1
+  `).get(appId, name, excludeTestId === null ? -1 : excludeTestId);
+  return !!row;
+}
+
 // Rename / update test (admin or developer)
 router.put('/:id', authenticateToken, requireDeveloper, async (req, res) => {
   try {
@@ -835,11 +848,15 @@ router.put('/:id', authenticateToken, requireDeveloper, async (req, res) => {
     if (!name || !name.trim()) {
       return res.status(400).json({ error: 'Test name is required' });
     }
+    if (await isDuplicateTestName(test.app_id || 1, name, test.id)) {
+      return res.status(409).json({ error: `A test named "${name.trim()}" already exists in this application` });
+    }
     if (description !== undefined) {
       await testsDb.prepare('UPDATE tests SET name = ?, description = ? WHERE id = ?').run(name.trim(), description, req.params.id);
     } else {
       await testsDb.prepare('UPDATE tests SET name = ? WHERE id = ?').run(name.trim(), req.params.id);
     }
+    try { cache.invalidatePrefix('stepCount:tests_minimal'); cache.invalidatePrefix('users_'); } catch {}
     res.json({ message: 'Test updated successfully' });
   } catch (error) {
     console.error('Update test error:', error);
@@ -1247,6 +1264,9 @@ router.post('/', authenticateToken, requireDeveloper, async (req, res) => {
     const { name, description } = req.body;
     if (!name || !String(name).trim()) {
       return res.status(400).json({ error: 'Test name is required' });
+    }
+    if (await isDuplicateTestName(appId, String(name))) {
+      return res.status(409).json({ error: `A test named "${String(name).trim()}" already exists in this application` });
     }
     
     const result = await testsDb.prepare(`

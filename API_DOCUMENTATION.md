@@ -322,6 +322,13 @@ curl -X POST http://localhost:4006/api/tests \
   }'
 ```
 
+### 4.1b Rename Test (`PUT /api/tests/{id}`)
+Renames an already-uploaded test (optionally updating its description). Allowed for admin/developer keys and users, only for tests that belong to their own application; tests of other apps return `403`.
+```bash
+curl -X PUT http://localhost:4005/api/tests/42   -H "X-API-Key: qc_your_key"   -H "Content-Type: application/json"   -d '{ "name": "New Test Name" }'
+```
+Returns `{ "message": "Test updated successfully" }`. `name` is required; `description` is optional. Names must be unique within the application (case-insensitive); a duplicate returns `409`. The same rule applies to `POST /api/tests`.
+
 ### 4.2 Add Step to Test (`POST /api/tests/{id}/steps`)
 ```bash
 curl -X POST http://localhost:4006/api/tests/5/steps \
